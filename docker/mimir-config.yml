@@ -1,0 +1,25 @@
+# Minimal Mimir configuration
+limits:
+  compactor_blocks_retention_period: 0d
+
+# Storage configuration
+blocks_storage:
+  backend: filesystem
+  filesystem:
+    dir: /data/blocks
+
+# Distributor configuration
+distributor:
+  ring:
+    kvstore:
+      store: inmemory
+
+# Ingester configuration
+ingester:
+  ring:
+    kvstore:
+      store: inmemory
+
+# Store gateway configuration
+store_gateway:
+  sharding_enabled: false

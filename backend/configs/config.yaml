@@ -1,0 +1,164 @@
+server:
+  port: 8080
+  mode: debug
+  read_timeout: 60s
+  write_timeout: 60s
+
+# 认证配置
+auth:
+  jwt:
+    secret_key: "0oOsxsqb0ki3zNbmG5MaYEFpZUz2YAgtlem7YtNPPmY="
+    token_duration: 24h
+  iflow:
+    endpoint: "https://iflow.aliyuncs.com"
+    app_id: ""
+    app_secret: ""
+    timeout: 30s
+  oauth2:
+    endpoint: "https://iflow.aliyuncs.com"
+    client_id: ""
+    client_secret: ""
+    redirect_uri: "http://localhost:3000/login"
+    scopes: "openid profile email"
+
+# 多数据源配置
+datasources:
+  # Grafana 实例 1 - 应用监控
+  grafana-app:
+    type: grafana
+    url: http://localhost:3001
+    api_key: ""
+    timeout: 30s
+    enabled: true
+    datasources:
+      - name: loki
+        type: loki
+        url: http://localhost:3100
+      - name: mimir
+        type: prometheus
+        url: http://localhost:9009
+      - name: tempo
+        type: tempo
+        url: http://localhost:4318
+      - name: pyroscope
+        type: pyroscope
+        url: http://localhost:4040
+
+  # Grafana 实例 2 - 硬件监控
+  grafana-hardware:
+    type: grafana
+    url: http://localhost:3002
+    api_key: ""
+    timeout: 30s
+    enabled: true
+    datasources:
+      - name: victoria-metrics
+        type: prometheus
+        url: http://localhost:8428
+      - name: loki-hardware
+        type: loki
+        url: http://localhost:3101
+
+  # VictoriaMetrics vmauth 接口
+  victoria-metrics-vmauth:
+    type: victoria-metrics
+    url: http://localhost:8429
+    timeout: 30s
+    enabled: true
+    # vmauth 配置
+    auth:
+      username: ""
+      password: ""
+
+# 智能分析配置
+analysis:
+  # 根因分析配置
+  root_cause:
+    enabled: true
+    confidence_threshold: 0.7
+    max_depth: 5
+
+  # 异常检测配置
+  anomaly_detection:
+    enabled: true
+    algorithms:
+      - zscore
+      - iqr
+      - isolation_forest
+    threshold: 2.0
+
+# iFlow CLI 集成配置
+iflow:
+  enabled: true
+  # 自然语言处理配置
+  nlp:
+    enabled: true
+    default_model: "gpt-4"
+    # 可用的 AI 模型配置
+    models:
+      - name: "gpt-4"
+        provider: "openai"
+        api_key: ""
+        api_base: "https://api.openai.com/v1"
+        max_tokens: 2000
+        temperature: 0.7
+        description: "OpenAI GPT-4 - 最强大的模型"
+        enabled: true
+
+      - name: "gpt-3.5-turbo"
+        provider: "openai"
+        api_key: ""
+        api_base: "https://api.openai.com/v1"
+        max_tokens: 2000
+        temperature: 0.7
+        description: "OpenAI GPT-3.5 Turbo - 快速且经济"
+        enabled: true
+
+      - name: "qwen-turbo"
+        provider: "dashscope"
+        api_key: ""
+        api_base: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        max_tokens: 2000
+        temperature: 0.7
+        description: "通义千问 Turbo - 阿里云大模型"
+        enabled: true
+
+      - name: "qwen-plus"
+        provider: "dashscope"
+        api_key: ""
+        api_base: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        max_tokens: 2000
+        temperature: 0.7
+        description: "通义千问 Plus - 阿里云增强模型"
+        enabled: true
+
+      - name: "qwen-max"
+        provider: "dashscope"
+        api_key: ""
+        api_base: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        max_tokens: 2000
+        temperature: 0.7
+        description: "通义千问 Max - 阿里云最强模型"
+        enabled: true
+
+      - name: "local-rule"
+        provider: "local"
+        api_key: ""
+        api_base: ""
+        max_tokens: 2000
+        temperature: 0.7
+        description: "本地规则引擎 - 无需 API 调用"
+        enabled: true
+
+# 告警配置
+alerting:
+  enabled: true
+  notification_channels:
+    - email
+    - dingtalk
+    - wechat
+
+logging:
+  level: info
+  format: json
+  output: stdout

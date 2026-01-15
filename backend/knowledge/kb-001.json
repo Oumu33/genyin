@@ -1,0 +1,28 @@
+{
+  "id": "kb-001",
+  "title": "CPU 使用率过高",
+  "category": "cpu",
+  "keywords": [
+    "cpu",
+    "high",
+    "usage",
+    "load",
+    "占用",
+    "过高"
+  ],
+  "problem": "CPU 使用率持续过高，导致系统响应缓慢",
+  "symptoms": [
+    "系统响应缓慢",
+    "进程延迟增加",
+    "load average 过高"
+  ],
+  "cause": "可能是由于计算密集型任务、死循环、资源竞争或系统负载过高导致",
+  "solution": "1. 使用 top/htop 查看进程 CPU 占用\n2. 找到高 CPU 占用的进程\n3. 检查进程是否有异常行为\n4. 考虑优化代码或增加资源\n5. 设置 CPU 使用率告警阈值",
+  "prevention": "1. 定期监控 CPU 使用率\n2. 设置合理的告警阈值\n3. 优化代码性能\n4. 使用负载均衡分散压力",
+  "references": null,
+  "priority": 8,
+  "confidence": 0.9,
+  "created_at": "2026-01-15T14:05:04.804366475+08:00",
+  "updated_at": "2026-01-15T14:05:04.80436658+08:00",
+  "metadata": null
+}

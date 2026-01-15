@@ -1,0 +1,28 @@
+{
+  "id": "kb-002",
+  "title": "内存泄漏",
+  "category": "memory",
+  "keywords": [
+    "memory",
+    "leak",
+    "内存",
+    "泄漏",
+    "oom",
+    "out of memory"
+  ],
+  "problem": "应用程序内存使用持续增长，最终导致 OOM",
+  "symptoms": [
+    "内存使用持续增长",
+    "进程被 OOM Killer 杀死",
+    "系统变慢"
+  ],
+  "cause": "可能是由于内存未释放、缓存未清理、对象生命周期管理不当或第三方库问题导致",
+  "solution": "1. 使用 pmap/valgrind 分析内存使用\n2. 检查代码中的内存分配\n3. 使用内存分析工具（如 pprof）\n4. 修复内存泄漏点\n5. 增加内存或优化代码",
+  "prevention": "1. 使用智能指针或垃圾回收\n2. 定期重启服务\n3. 监控内存使用趋势\n4. 设置内存告警",
+  "references": null,
+  "priority": 9,
+  "confidence": 0.95,
+  "created_at": "2026-01-15T14:05:04.804632198+08:00",
+  "updated_at": "2026-01-15T14:05:04.804632308+08:00",
+  "metadata": null
+}

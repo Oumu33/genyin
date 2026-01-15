@@ -1,0 +1,10 @@
+*.md
+.git
+.gitignore
+.env
+node_modules
+dist
+build
+*.log
+coverage
+.DS_Store
