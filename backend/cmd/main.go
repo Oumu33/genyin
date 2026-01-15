@@ -188,11 +188,39 @@ func setupRouter(cfg *config.Config, services *service.Services, jwtMgr *auth.JW
 			knowledge.GET("", knowledgeAPI.ListKnowledge)
 			knowledge.POST("", knowledgeAPI.CreateKnowledge)
 			knowledge.GET("/search", knowledgeAPI.SearchKnowledge)
+			knowledge.GET("/semantic-search", knowledgeAPI.SemanticSearchKnowledge)
+			knowledge.GET("/hybrid-search", knowledgeAPI.HybridSearchKnowledge)
+			knowledge.GET("/rerank-search", knowledgeAPI.RerankSearchKnowledge)
 			knowledge.GET("/categories", knowledgeAPI.GetCategories)
 			knowledge.GET("/stats", knowledgeAPI.GetStats)
 			knowledge.GET("/:id", knowledgeAPI.GetKnowledge)
 			knowledge.PUT("/:id", knowledgeAPI.UpdateKnowledge)
 			knowledge.DELETE("/:id", knowledgeAPI.DeleteKnowledge)
+			// 权限控制
+			knowledge.POST("/:id/permission", knowledgeAPI.GrantPermission)
+			knowledge.DELETE("/:id/permission", knowledgeAPI.RevokePermission)
+			knowledge.GET("/:id/permissions", knowledgeAPI.GetUserPermissions)
+			knowledge.PUT("/:id/public", knowledgeAPI.SetPublic)
+			// 检索监控
+			knowledge.POST("/search/feedback", knowledgeAPI.RecordSearchFeedback)
+			knowledge.GET("/search/metrics", knowledgeAPI.GetSearchMetrics)
+			knowledge.GET("/search/top", knowledgeAPI.GetTopQueries)
+			knowledge.GET("/search/failed", knowledgeAPI.GetFailedQueries)
+			knowledge.GET("/search/quality", knowledgeAPI.EvaluateSearchQuality)
+		}
+
+		// 对话管理 API（需要认证）
+		conversationAPI := api.NewConversationAPI(services.IFlowService)
+		conversation := v1.Group("/conversation")
+		conversation.Use(authMiddleware.Authenticate())
+		{
+			conversation.POST("/session", conversationAPI.CreateSession)
+			conversation.GET("/sessions", conversationAPI.ListSessions)
+			conversation.GET("/session/:session_id", conversationAPI.GetSession)
+			conversation.DELETE("/session/:session_id", conversationAPI.DeleteSession)
+			conversation.GET("/session/:session_id/messages", conversationAPI.GetMessages)
+			conversation.GET("/session/:session_id/context", conversationAPI.GetContext)
+			conversation.POST("/session/:session_id/clear", conversationAPI.ClearMessages)
 		}
 	}
 

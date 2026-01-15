@@ -5,10 +5,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/genyin/genyin/internal/pkg/embedding"
+	"github.com/genyin/genyin/internal/pkg/vectorstore"
 	"go.uber.org/zap"
 )
 
@@ -17,6 +20,37 @@ type KnowledgeBase struct {
 	knowledgeDir string
 	knowledge    map[string]*KnowledgeItem
 	mu           sync.RWMutex
+	embeddingClient *embedding.EmbeddingClient
+	vectorStore     vectorstore.VectorStoreInterface
+	enableSemantic  bool
+	rerankManager   Reranker
+	permissionMgr   *permission.PermissionManager
+	searchMonitor   *monitor.SearchMonitor
+	citationMgr     *citation.CitationManager
+	searchCache     *cache.SearchCache
+	perfMonitor     *cache.PerformanceMonitor
+	cacheEnabled    bool
+}
+
+// Reranker 重排序器接口
+type Reranker interface {
+	Rerank(query string, candidates []RerankCandidate) ([]*RerankResult, error)
+}
+
+// RerankCandidate 重排序候选
+type RerankCandidate struct {
+	ID       string                 `json:"id"`
+	Content  string                 `json:"content"`
+	Score    float64                `json:"score"`
+	Metadata map[string]interface{} `json:"metadata"`
+}
+
+// RerankResult 重排序结果
+type RerankResult struct {
+	ID       string  `json:"id"`
+	Score    float64 `json:"score"`    // 重排序后的分数
+	Reason   string  `json:"reason"`   // 排序原因
+	Original float64 `json:"original"` // 原始分数
 }
 
 // KnowledgeItem 知识条目
@@ -46,15 +80,36 @@ type KnowledgeMatch struct {
 }
 
 // NewKnowledgeBase 创建知识库服务
-func NewKnowledgeBase(knowledgeDir string) (*KnowledgeBase, error) {
+func NewKnowledgeBase(knowledgeDir string, embeddingClient *embedding.EmbeddingClient, rerankManager Reranker, vectorStoreCfg *vectorstore.VectorStoreConfig) (*KnowledgeBase, error) {
 	kb := &KnowledgeBase{
-		knowledgeDir: knowledgeDir,
-		knowledge:    make(map[string]*KnowledgeItem),
+		knowledgeDir:    knowledgeDir,
+		knowledge:       make(map[string]*KnowledgeItem),
+		embeddingClient: embeddingClient,
+		enableSemantic:  embeddingClient != nil,
+		rerankManager:   rerankManager,
+		permissionMgr:   permission.NewPermissionManager(),
+		searchMonitor:   monitor.NewSearchMonitor(),
+		citationMgr:     citation.NewCitationManager(),
+		searchCache:     cache.NewSearchCache(1000),
+		perfMonitor:     cache.NewPerformanceMonitor(),
+		cacheEnabled:    true,
 	}
 
 	// 确保知识库目录存在
 	if err := os.MkdirAll(knowledgeDir, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create knowledge directory: %w", err)
+	}
+
+	// 初始化向量存储
+	if kb.enableSemantic && vectorStoreCfg != nil {
+		vectorStore, err := vectorstore.NewVectorStore(vectorStoreCfg)
+		if err != nil {
+			zap.L().Warn("Failed to initialize vector store", zap.Error(err))
+			kb.enableSemantic = false
+		} else {
+			kb.vectorStore = vectorStore
+			zap.L().Info("Vector store initialized", zap.String("type", vectorStoreCfg.Type), zap.Int("vectors", kb.vectorStore.Size()))
+		}
 	}
 
 	// 加载知识库
@@ -66,6 +121,13 @@ func NewKnowledgeBase(knowledgeDir string) (*KnowledgeBase, error) {
 	if len(kb.knowledge) == 0 {
 		if err := kb.initDefaultKnowledge(); err != nil {
 			zap.L().Error("Failed to initialize default knowledge", zap.Error(err))
+		}
+	}
+
+	// 重建向量索引
+	if kb.enableSemantic && kb.vectorStore.Size() == 0 {
+		if err := kb.rebuildVectorIndex(); err != nil {
+			zap.L().Warn("Failed to rebuild vector index", zap.Error(err))
 		}
 	}
 
@@ -193,13 +255,16 @@ func (kb *KnowledgeBase) initDefaultKnowledge() error {
 }
 
 // Add 添加知识条目
-func (kb *KnowledgeBase) Add(item *KnowledgeItem) error {
+func (kb *KnowledgeBase) Add(item *KnowledgeItem, owner string) error {
 	if item.ID == "" {
 		return fmt.Errorf("knowledge item ID cannot be empty")
 	}
 
 	item.CreatedAt = time.Now()
 	item.UpdatedAt = time.Now()
+
+	// 创建ACL
+	kb.permissionMgr.CreateACL(item.ID, owner)
 
 	kb.mu.Lock()
 	defer kb.mu.Unlock()
@@ -216,6 +281,25 @@ func (kb *KnowledgeBase) Add(item *KnowledgeItem) error {
 	}
 
 	kb.knowledge[item.ID] = item
+
+	// 如果启用了语义检索，生成并存储向量
+	if kb.enableSemantic && kb.embeddingClient != nil && kb.vectorStore != nil {
+		// 组合文本：标题 + 问题描述 + 症状
+		text := fmt.Sprintf("%s\n%s\n%s", item.Title, item.Problem, strings.Join(item.Symptoms, "\n"))
+		vector, err := kb.embeddingClient.Embed(text)
+		if err != nil {
+			zap.L().Warn("Failed to generate embedding for new knowledge item",
+				zap.String("id", item.ID),
+				zap.Error(err))
+		} else {
+			if err := kb.vectorStore.Add(item.ID, text, vector); err != nil {
+				zap.L().Warn("Failed to add vector for new knowledge item",
+					zap.String("id", item.ID),
+					zap.Error(err))
+			}
+		}
+	}
+
 	return nil
 }
 
@@ -259,6 +343,25 @@ func (kb *KnowledgeBase) Update(item *KnowledgeItem) error {
 	}
 
 	kb.knowledge[item.ID] = item
+
+	// 如果启用了语义检索，更新向量
+	if kb.enableSemantic && kb.embeddingClient != nil && kb.vectorStore != nil {
+		// 组合文本：标题 + 问题描述 + 症状
+		text := fmt.Sprintf("%s\n%s\n%s", item.Title, item.Problem, strings.Join(item.Symptoms, "\n"))
+		vector, err := kb.embeddingClient.Embed(text)
+		if err != nil {
+			zap.L().Warn("Failed to generate embedding for updated knowledge item",
+				zap.String("id", item.ID),
+				zap.Error(err))
+		} else {
+			if err := kb.vectorStore.Add(item.ID, text, vector); err != nil {
+				zap.L().Warn("Failed to update vector for knowledge item",
+					zap.String("id", item.ID),
+					zap.Error(err))
+			}
+		}
+	}
+
 	return nil
 }
 
@@ -278,6 +381,16 @@ func (kb *KnowledgeBase) Delete(id string) error {
 	}
 
 	delete(kb.knowledge, id)
+
+	// 如果启用了语义检索，删除向量
+	if kb.enableSemantic && kb.vectorStore != nil {
+		if err := kb.vectorStore.Delete(id); err != nil {
+			zap.L().Warn("Failed to delete vector for knowledge item",
+				zap.String("id", id),
+				zap.Error(err))
+		}
+	}
+
 	return nil
 }
 
@@ -298,6 +411,16 @@ func (kb *KnowledgeBase) List(category string) []*KnowledgeItem {
 
 // Search 搜索知识条目
 func (kb *KnowledgeBase) Search(query string, limit int) []*KnowledgeMatch {
+	startTime := time.Now()
+
+	// 检查缓存
+	if kb.cacheEnabled {
+		if cached, exists := kb.searchCache.Get(query); exists {
+			zap.L().Debug("Search cache hit", zap.String("query", query))
+			return cached.Results.([]*KnowledgeMatch)
+		}
+	}
+
 	kb.mu.RLock()
 	defer kb.mu.RUnlock()
 
@@ -356,6 +479,27 @@ func (kb *KnowledgeBase) Search(query string, limit int) []*KnowledgeMatch {
 		matches = matches[:limit]
 	}
 
+	// 记录性能指标
+	duration := time.Since(startTime)
+	kb.perfMonitor.Record("search", duration, nil)
+
+	// 记录检索事件
+	responseTime := duration.Milliseconds()
+	event := &monitor.SearchEvent{
+		Query:        query,
+		Success:      len(matches) > 0,
+		ResultCount:  len(matches),
+		ResponseTime: float64(responseTime),
+		Timestamp:    time.Now(),
+		Metadata:     map[string]interface{}{"search_type": "keyword"},
+	}
+	kb.searchMonitor.RecordSearch(event)
+
+	// 缓存结果
+	if kb.cacheEnabled && len(matches) > 0 {
+		kb.searchCache.Set(query, matches, len(matches), 5*time.Minute)
+	}
+
 	return matches
 }
 
@@ -396,9 +540,400 @@ func (kb *KnowledgeBase) Stats() map[string]interface{} {
 	defer kb.mu.RUnlock()
 
 	stats := map[string]interface{}{
-		"total_items": len(kb.knowledge),
-		"categories":  kb.GetCategories(),
+		"total_items":    len(kb.knowledge),
+		"categories":     kb.GetCategories(),
+		"semantic_search": kb.enableSemantic,
+	}
+
+	if kb.vectorStore != nil {
+		stats["vector_count"] = kb.vectorStore.Size()
 	}
 
 	return stats
+}
+
+// rebuildVectorIndex 重建向量索引
+func (kb *KnowledgeBase) rebuildVectorIndex() error {
+	if !kb.enableSemantic || kb.embeddingClient == nil || kb.vectorStore == nil {
+		return fmt.Errorf("semantic search not enabled")
+	}
+
+	kb.mu.RLock()
+	items := make([]*KnowledgeItem, 0, len(kb.knowledge))
+	for _, item := range kb.knowledge {
+		items = append(items, item)
+	}
+	kb.mu.RUnlock()
+
+	if len(items) == 0 {
+		return nil
+	}
+
+	// 批量生成embedding
+	texts := make([]string, len(items))
+	itemIDs := make([]string, len(items))
+	for i, item := range items {
+		// 组合文本：标题 + 问题描述 + 症状
+		text := fmt.Sprintf("%s\n%s\n%s", item.Title, item.Problem, strings.Join(item.Symptoms, "\n"))
+		texts[i] = text
+		itemIDs[i] = item.ID
+	}
+
+	// 批量生成embedding
+	results, err := kb.embeddingClient.EmbedBatch(texts)
+	if err != nil {
+		return fmt.Errorf("failed to generate embeddings: %w", err)
+	}
+
+	// 批量添加到向量存储
+	entries := make(map[string]struct{ Text string; Vector []float64 })
+	for i, result := range results {
+		entries[itemIDs[i]] = struct{ Text string; Vector []float64 }{
+			Text:   texts[i],
+			Vector: result.Vector,
+		}
+	}
+
+	if err := kb.vectorStore.BatchAdd(entries); err != nil {
+		return fmt.Errorf("failed to add vectors: %w", err)
+	}
+
+	zap.L().Info("Vector index rebuilt", zap.Int("items", len(items)))
+	return nil
+}
+
+// SemanticSearch 语义搜索
+func (kb *KnowledgeBase) SemanticSearch(query string, limit int) ([]*KnowledgeMatch, error) {
+	if !kb.enableSemantic || kb.embeddingClient == nil || kb.vectorStore == nil {
+		return nil, fmt.Errorf("semantic search not enabled")
+	}
+
+	// 生成查询向量
+	queryVector, err := kb.embeddingClient.Embed(query)
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate query embedding: %w", err)
+	}
+
+	// 搜索相似向量
+	topK := limit
+	if topK <= 0 {
+		topK = 10
+	}
+	searchResults, err := kb.vectorStore.Search(queryVector, topK)
+	if err != nil {
+		return nil, fmt.Errorf("failed to search vectors: %w", err)
+	}
+
+	// 转换为KnowledgeMatch
+	kb.mu.RLock()
+	defer kb.mu.RUnlock()
+
+	matches := make([]*KnowledgeMatch, 0, len(searchResults))
+	for _, result := range searchResults {
+		item, exists := kb.knowledge[result.ID]
+		if !exists {
+			continue
+		}
+
+		matches = append(matches, &KnowledgeMatch{
+			Item:            item,
+			Score:           result.Score,
+			MatchedKeywords: []string{},
+		})
+	}
+
+	return matches, nil
+}
+
+// HybridSearch 混合搜索（关键词匹配 + 语义检索）
+func (kb *KnowledgeBase) HybridSearch(query string, limit int) ([]*KnowledgeMatch, error) {
+	// 获取关键词匹配结果
+	keywordMatches := kb.Search(query, limit*2)
+
+	// 如果语义检索未启用，直接返回关键词匹配结果
+	if !kb.enableSemantic || kb.embeddingClient == nil || kb.vectorStore == nil {
+		return keywordMatches[:min(limit, len(keywordMatches))], nil
+	}
+
+	// 获取语义检索结果
+	semanticMatches, err := kb.SemanticSearch(query, limit*2)
+	if err != nil {
+		zap.L().Warn("Semantic search failed, using keyword only", zap.Error(err))
+		return keywordMatches[:min(limit, len(keywordMatches))], nil
+	}
+
+	// 合并结果，去重
+	merged := make(map[string]*KnowledgeMatch)
+
+	// 添加关键词匹配结果（权重 0.3）
+	for _, match := range keywordMatches {
+		if existing, ok := merged[match.Item.ID]; ok {
+			// 已经存在，取更高的分数
+			if match.Score > existing.Score {
+				existing.Score = match.Score * 0.3
+				existing.MatchedKeywords = match.MatchedKeywords
+			}
+		} else {
+			merged[match.Item.ID] = &KnowledgeMatch{
+				Item:            match.Item,
+				Score:           match.Score * 0.3,
+				MatchedKeywords: match.MatchedKeywords,
+			}
+		}
+	}
+
+	// 添加语义检索结果（权重 0.7）
+	for _, match := range semanticMatches {
+		if existing, ok := merged[match.Item.ID]; ok {
+			// 已经存在，累加分数
+			existing.Score += match.Score * 0.7
+		} else {
+			merged[match.Item.ID] = &KnowledgeMatch{
+				Item:            match.Item,
+				Score:           match.Score * 0.7,
+				MatchedKeywords: []string{},
+			}
+		}
+	}
+
+	// 转换为列表并排序
+	results := make([]*KnowledgeMatch, 0, len(merged))
+	for _, match := range merged {
+		results = append(results, match)
+	}
+
+	// 按分数排序
+	sort.Slice(results, func(i, j int) bool {
+		return results[i].Score > results[j].Score
+	})
+
+	// 限制结果数量
+	if limit > 0 && len(results) > limit {
+		results = results[:limit]
+	}
+
+	return results, nil
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// RerankSearch 重排序搜索
+func (kb *KnowledgeBase) RerankSearch(query string, limit int) ([]*KnowledgeMatch, error) {
+	// 先进行混合搜索获取候选结果
+	candidates, err := kb.HybridSearch(query, limit*2)
+	if err != nil {
+		return nil, err
+	}
+
+	// 如果没有配置重排序器，直接返回原始结果
+	if kb.rerankManager == nil {
+		return candidates[:min(limit, len(candidates))], nil
+	}
+
+	// 转换为RerankCandidate格式
+	rerankCandidates := make([]RerankCandidate, len(candidates))
+	for i, match := range candidates {
+		// 组合内容：标题 + 问题描述 + 症状
+		content := fmt.Sprintf("%s\n%s\n%s", match.Item.Title, match.Item.Problem, strings.Join(match.Item.Symptoms, "\n"))
+
+		metadata := map[string]interface{}{
+			"category":   match.Item.Category,
+			"priority":   match.Item.Priority,
+			"confidence": match.Item.Confidence,
+			"updated_at": match.Item.UpdatedAt.Unix(),
+		}
+
+		rerankCandidates[i] = RerankCandidate{
+			ID:       match.Item.ID,
+			Content:  content,
+			Score:    match.Score,
+			Metadata: metadata,
+		}
+	}
+
+	// 调用重排序器
+	rerankResults, err := kb.rerankManager.Rerank(query, rerankCandidates)
+	if err != nil {
+		zap.L().Warn("Rerank failed, using original results", zap.Error(err))
+		return candidates[:min(limit, len(candidates))], nil
+	}
+
+	// 转换回KnowledgeMatch格式
+	kb.mu.RLock()
+	defer kb.mu.RUnlock()
+
+	results := make([]*KnowledgeMatch, 0, len(rerankResults))
+	for _, result := range rerankResults {
+		item, exists := kb.knowledge[result.ID]
+		if !exists {
+			continue
+		}
+
+		results = append(results, &KnowledgeMatch{
+			Item:            item,
+			Score:           result.Score,
+			MatchedKeywords: []string{},
+		})
+	}
+
+	// 限制结果数量
+	if limit > 0 && len(results) > limit {
+		results = results[:limit]
+	}
+
+	return results, nil
+}
+
+// SetRerankManager 设置重排序器
+func (kb *KnowledgeBase) SetRerankManager(rerankManager Reranker) {
+	kb.mu.Lock()
+	defer kb.mu.Unlock()
+	kb.rerankManager = rerankManager
+}
+
+// CheckPermission 检查权限
+func (kb *KnowledgeBase) CheckPermission(knowledgeID, userID string, requiredPermission permission.Permission) bool {
+	return kb.permissionMgr.CheckPermission(knowledgeID, userID, requiredPermission)
+}
+
+// GrantPermission 授予权限
+func (kb *KnowledgeBase) GrantPermission(knowledgeID, userID string, permission permission.Permission) error {
+	return kb.permissionMgr.GrantPermission(knowledgeID, userID, permission)
+}
+
+// RevokePermission 撤销权限
+func (kb *KnowledgeBase) RevokePermission(knowledgeID, userID string, permission permission.Permission) error {
+	return kb.permissionMgr.RevokePermission(knowledgeID, userID, permission)
+}
+
+// GetAccessibleKnowledge 获取用户可访问的知识列表
+func (kb *KnowledgeBase) GetAccessibleKnowledge(userID string, requiredPermission permission.Permission) []*KnowledgeItem {
+	kb.mu.RLock()
+	defer kb.mu.RUnlock()
+
+	accessibleIDs := kb.permissionMgr.GetAccessibleKnowledge(userID, requiredPermission)
+
+	items := make([]*KnowledgeItem, 0)
+	for _, id := range accessibleIDs {
+		if item, exists := kb.knowledge[id]; exists {
+			items = append(items, item)
+		}
+	}
+
+	return items
+}
+
+// GetUserPermissions 获取用户在特定知识上的权限
+func (kb *KnowledgeBase) GetUserPermissions(knowledgeID, userID string) ([]permission.Permission, error) {
+	return kb.permissionMgr.GetUserPermissions(knowledgeID, userID)
+}
+
+// SetPublic 设置知识公开状态
+func (kb *KnowledgeBase) SetPublic(knowledgeID string, public bool) error {
+	return kb.permissionMgr.SetPublic(knowledgeID, public)
+}
+
+// GetPermissionStats 获取权限统计信息
+func (kb *KnowledgeBase) GetPermissionStats() map[string]interface{} {
+	return kb.permissionMgr.GetStats()
+}
+
+// RecordSearchFeedback 记录检索反馈
+func (kb *KnowledgeBase) RecordSearchFeedback(feedback *monitor.SearchFeedback) {
+	kb.searchMonitor.RecordFeedback(feedback)
+}
+
+// GetSearchMetrics 获取检索指标
+func (kb *KnowledgeBase) GetSearchMetrics(query string) (*monitor.SearchMetrics, error) {
+	return kb.searchMonitor.GetMetrics(query)
+}
+
+// GetAllSearchMetrics 获取所有检索指标
+func (kb *KnowledgeBase) GetAllSearchMetrics() []*monitor.SearchMetrics {
+	return kb.searchMonitor.GetAllMetrics()
+}
+
+// GetTopQueries 获取热门查询
+func (kb *KnowledgeBase) GetTopQueries(limit int) []*monitor.SearchMetrics {
+	return kb.searchMonitor.GetTopQueries(limit)
+}
+
+// GetFailedQueries 获取失败的查询
+func (kb *KnowledgeBase) GetFailedQueries(limit int) []*monitor.SearchMetrics {
+	return kb.searchMonitor.GetFailedQueries(limit)
+}
+
+// GetLowRatedQueries 获取低评分查询
+func (kb *KnowledgeBase) GetLowRatedQueries(limit int) []*monitor.SearchMetrics {
+	return kb.searchMonitor.GetLowRatedQueries(limit)
+}
+
+// GetSearchStats 获取检索统计信息
+func (kb *KnowledgeBase) GetSearchStats() map[string]interface{} {
+	return kb.searchMonitor.GetStats()
+}
+
+// EvaluateSearchQuality 评估检索质量
+func (kb *KnowledgeBase) EvaluateSearchQuality(query string) (*monitor.SearchQualityReport, error) {
+	return kb.searchMonitor.EvaluateSearchQuality(query)
+}
+
+// ClearSearchMetrics 清除检索指标
+func (kb *KnowledgeBase) ClearSearchMetrics(query string) error {
+	return kb.searchMonitor.ClearMetrics(query)
+}
+
+// EnableCache 启用缓存
+func (kb *KnowledgeBase) EnableCache() {
+	kb.cacheEnabled = true
+}
+
+// DisableCache 禁用缓存
+func (kb *KnowledgeBase) DisableCache() {
+	kb.cacheEnabled = false
+}
+
+// ClearCache 清空缓存
+func (kb *KnowledgeBase) ClearCache() {
+	kb.searchCache.Clear()
+}
+
+// GetCacheStats 获取缓存统计信息
+func (kb *KnowledgeBase) GetCacheStats() map[string]interface{} {
+	return kb.searchCache.GetStats()
+}
+
+// GetPerformanceMetrics 获取性能指标
+func (kb *KnowledgeBase) GetPerformanceMetrics(name string) (*cache.PerformanceMetric, error) {
+	return kb.perfMonitor.GetMetric(name)
+}
+
+// GetAllPerformanceMetrics 获取所有性能指标
+func (kb *KnowledgeBase) GetAllPerformanceMetrics() []*cache.PerformanceMetric {
+	return kb.perfMonitor.GetAllMetrics()
+}
+
+// GetPerformanceStats 获取性能统计信息
+func (kb *KnowledgeBase) GetPerformanceStats() map[string]interface{} {
+	return kb.perfMonitor.GetStats()
+}
+
+// GetSlowOperations 获取慢操作
+func (kb *KnowledgeBase) GetSlowOperations(threshold time.Duration) []*cache.PerformanceMetric {
+	return kb.perfMonitor.GetSlowOperations(threshold)
+}
+
+// GetErrorOperations 获取错误操作
+func (kb *KnowledgeBase) GetErrorOperations() []*cache.PerformanceMetric {
+	return kb.perfMonitor.GetErrorOperations()
+}
+
+// ClearPerformanceMetrics 清空性能指标
+func (kb *KnowledgeBase) ClearPerformanceMetrics() {
+	kb.perfMonitor.Clear()
 }

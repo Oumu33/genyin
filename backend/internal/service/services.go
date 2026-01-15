@@ -1,8 +1,13 @@
 package service
 
 import (
+	"path/filepath"
+
 	"github.com/genyin/genyin/internal/pkg/config"
+	"github.com/genyin/genyin/internal/pkg/embedding"
 	"github.com/genyin/genyin/internal/pkg/llm"
+	"github.com/genyin/genyin/internal/pkg/rerank"
+	"github.com/genyin/genyin/internal/pkg/vectorstore"
 )
 
 type Services struct {
@@ -14,6 +19,7 @@ type Services struct {
 	IFlowService        *IFlowService
 	QueryPlanner        *QueryPlanner
 	CorrelationAnalyzer *CorrelationAnalyzer
+	RerankManager       *rerank.RerankManager
 }
 
 func NewServices(cfg *config.Config) *Services {
@@ -23,9 +29,33 @@ func NewServices(cfg *config.Config) *Services {
 		panic("Failed to initialize datasource manager: " + err.Error())
 	}
 
+	// 初始化 Embedding 客户端（用于语义检索）
+	var embeddingClient *embedding.EmbeddingClient
+	if len(cfg.IFlow.NLP.Models) > 0 {
+		for _, model := range cfg.IFlow.NLP.Models {
+			if model.Enabled && model.Provider == "openai" {
+				// 使用 OpenAI 的 embedding API
+				embedCfg := &embedding.EmbeddingConfig{
+					Provider: model.Provider,
+					APIKey:   model.APIKey,
+					APIBase:  model.APIBase,
+					Model:    "text-embedding-3-small", // 使用轻量级embedding模型
+					Timeout:  30,
+				}
+				embeddingClient = embedding.NewEmbeddingClient(embedCfg)
+				break
+			}
+		}
+	}
+
 	// 初始化知识库（旧版）
 	knowledgeDir := "./knowledge"
-	knowledge, err := NewKnowledgeBase(knowledgeDir)
+	vectorStoreCfg := &vectorstore.VectorStoreConfig{
+		Type:       "local",
+		IndexDir:   filepath.Join(knowledgeDir, "vectors"),
+		Dimension:  1536, // OpenAI embedding维度
+	}
+	knowledge, err := NewKnowledgeBase(knowledgeDir, embeddingClient, nil, vectorStoreCfg)
 	if err != nil {
 		panic("Failed to initialize knowledge base: " + err.Error())
 	}
@@ -72,6 +102,12 @@ func NewServices(cfg *config.Config) *Services {
 	// 初始化 iFlow 服务
 	iflowService := NewiFlowService(cfg, analyzerV2)
 
+	// 初始化重排序管理器
+	rerankManager := rerank.NewRerankManager(llmClient)
+
+	// 将重排序器设置到知识库
+	knowledge.SetRerankManager(rerankManager)
+
 	return &Services{
 		DatasourceMgr:       datasourceMgr,
 		Knowledge:           knowledge,
@@ -81,5 +117,6 @@ func NewServices(cfg *config.Config) *Services {
 		IFlowService:        iflowService,
 		QueryPlanner:        queryPlanner,
 		CorrelationAnalyzer: correlationAnalyzer,
+		RerankManager:       rerankManager,
 	}
 }

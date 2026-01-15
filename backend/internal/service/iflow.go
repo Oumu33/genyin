@@ -9,13 +9,16 @@ import (
 
 	"github.com/genyin/genyin/internal/pkg/config"
 	"github.com/genyin/genyin/internal/pkg/llm"
+	"github.com/genyin/genyin/internal/pkg/conversation"
 	"go.uber.org/zap"
 )
 
 type IFlowService struct {
-	cfg         *config.Config
-	analyzerV2  *AnalyzerV2
-	llmClients  map[string]*llm.LLMClient
+	cfg                 *config.Config
+	analyzerV2          *AnalyzerV2
+	llmClients          map[string]*llm.LLMClient
+	conversationManager *conversation.ConversationManager
+	queryRewriter       *conversation.QueryRewriter
 }
 
 func NewiFlowService(cfg *config.Config, analyzerV2 *AnalyzerV2) *IFlowService {
@@ -35,16 +38,25 @@ func NewiFlowService(cfg *config.Config, analyzerV2 *AnalyzerV2) *IFlowService {
 		}
 	}
 
+	// 初始化对话管理器
+	conversationManager := conversation.NewConversationManager(10)
+
+	// 初始化查询改写器
+	queryRewriter := conversation.NewQueryRewriter(false) // 暂时禁用LLM改写
+
 	return &IFlowService{
-		cfg:         cfg,
-		analyzerV2:  analyzerV2,
-		llmClients:  llmClients,
+		cfg:                 cfg,
+		analyzerV2:          analyzerV2,
+		llmClients:          llmClients,
+		conversationManager: conversationManager,
+		queryRewriter:       queryRewriter,
 	}
 }
 
 type ChatRequest struct {
 	Message   string `json:"message" binding:"required"`
 	Model     string `json:"model"`
+	SessionID string `json:"session_id"`
 	StartTime string `json:"start_time"`
 	EndTime   string `json:"end_time"`
 	DeviceID  string `json:"device_id"`
@@ -70,11 +82,50 @@ type ChatMessage struct {
 
 // Chat 处理用户聊天消息
 func (ifs *IFlowService) Chat(ctx context.Context, req *ChatRequest) (*ChatResponse, error) {
-	zap.L().Info("Processing chat message", zap.String("message", req.Message), zap.String("model", req.Model))
+	zap.L().Info("Processing chat message", zap.String("message", req.Message), zap.String("model", req.Model), zap.String("session_id", req.SessionID))
+
+	// 获取或创建会话
+	var session *conversation.ConversationSession
+	var err error
+
+	if req.SessionID != "" {
+		session, err = ifs.conversationManager.GetSession(req.SessionID)
+		if err != nil {
+			zap.L().Warn("Session not found, creating new session", zap.String("session_id", req.SessionID))
+			session = ifs.conversationManager.CreateSession("default")
+		}
+	} else {
+		session = ifs.conversationManager.CreateSession("default")
+	}
+
+	// 添加用户消息到会话
+	metadata := map[string]interface{}{
+		"device_id": req.DeviceID,
+		"time_range": map[string]string{
+			"start": ifs.parseTime(req.StartTime, "1h"),
+			"end":   ifs.parseTime(req.EndTime, "now"),
+		},
+		"intent": ifs.parseIntent(req.Message).Type,
+	}
+
+	if err := session.AddMessage("user", req.Message, metadata); err != nil {
+		zap.L().Error("Failed to add message to session", zap.Error(err))
+	}
+
+	// 获取对话上下文
+	context := session.GetContext()
+
+	// 应用查询改写
+	rewrittenQuery, rewriteInfo := ifs.queryRewriter.RewriteQuery(req.Message, context)
+	zap.L().Info("Query rewritten",
+		zap.String("original", req.Message),
+		zap.String("rewritten", rewrittenQuery),
+		zap.String("rewrite_type", rewriteInfo.RewriteType),
+		zap.String("reason", rewriteInfo.Reason))
 
 	// 构建分析请求
 	analysisReq := &AnalysisRequest{
-		Question:  req.Message,
+		Question:  rewrittenQuery,
 		StartTime: ifs.parseTime(req.StartTime, "1h"),
 		EndTime:   ifs.parseTime(req.EndTime, "now"),
 		DeviceID:  req.DeviceID,
@@ -84,13 +135,32 @@ func (ifs *IFlowService) Chat(ctx context.Context, req *ChatRequest) (*ChatRespo
 	result, err := ifs.analyzerV2.AnalyzeQuestionV2(ctx, analysisReq)
 	if err != nil {
 		zap.L().Error("Analysis failed", zap.Error(err))
-		return ifs.handleGeneral(ctx, req)
+		response, _ := ifs.handleGeneral(ctx, req)
+
+		// 添加助手消息到会话
+		session.AddMessage("assistant", response.Message, map[string]interface{}{
+			"type": "text",
+			"confidence": response.Confidence,
+		})
+
+		return response, nil
 	}
+
+	// 添加助手消息到会话
+	session.AddMessage("assistant", result.Answer, map[string]interface{}{
+		"type": "analysis",
+		"confidence": result.Confidence,
+		"rewrite_info": rewriteInfo,
+	})
 
 	return &ChatResponse{
 		Message:    result.Answer,
 		Type:       "analysis",
-		Data:       map[string]interface{}{"analysis": result},
+		Data: map[string]interface{}{
+			"analysis": result,
+			"session_id": session.SessionID,
+			"rewrite_info": rewriteInfo,
+		},
 		Confidence: result.Confidence,
 		Timestamp:  time.Now(),
 	}, nil
@@ -476,4 +546,29 @@ func (ifs *IFlowService) ExportAnalysis(ctx context.Context, result *AnalysisRes
 	default:
 		return nil, fmt.Errorf("unsupported format: %s", format)
 	}
+}
+
+// CreateSession 创建对话会话
+func (ifs *IFlowService) CreateSession(userID string) *conversation.ConversationSession {
+	return ifs.conversationManager.CreateSession(userID)
+}
+
+// GetSession 获取对话会话
+func (ifs *IFlowService) GetSession(sessionID string) (*conversation.ConversationSession, error) {
+	return ifs.conversationManager.GetSession(sessionID)
+}
+
+// DeleteSession 删除对话会话
+func (ifs *IFlowService) DeleteSession(sessionID string) error {
+	return ifs.conversationManager.DeleteSession(sessionID)
+}
+
+// ListSessions 列出对话会话
+func (ifs *IFlowService) ListSessions(userID string) []*conversation.ConversationSession {
+	return ifs.conversationManager.GetSessionList(userID)
+}
+
+// CleanupOldSessions 清理旧会话
+func (ifs *IFlowService) CleanupOldSessions(maxAge time.Duration) int {
+	return ifs.conversationManager.CleanupOldSessions(maxAge)
 }

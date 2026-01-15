@@ -323,6 +323,16 @@ func (a *Analyzer) generateAnswerWithRAG(
 		return a.generateAnswer(question, metrics, logs, topology, rootCause), nil
 	}
 
+	// 使用混合检索获取知识
+	var matches []*KnowledgeMatch
+	var err error
+	matches, err = a.knowledge.HybridSearch(question, 5)
+	if err != nil {
+		// 如果混合检索失败，回退到关键词检索
+		zap.L().Warn("Hybrid search failed, falling back to keyword search", zap.Error(err))
+		matches = a.knowledge.Search(question, 5)
+	}
+
 	// 构建上下文
 	contextParts := make([]string, 0)
 
@@ -368,14 +378,14 @@ func (a *Analyzer) generateAnswerWithRAG(
 	}
 
 	// 2. 添加知识库上下文
-	if len(knowledgeMatches) > 0 {
+	if len(matches) > 0 {
 		contextParts = append(contextParts, "## 相关知识库")
-		for i, match := range knowledgeMatches {
+		for i, match := range matches {
 			contextParts = append(contextParts, fmt.Sprintf("### %s (匹配度: %.0f%%)", match.Item.Title, match.Score*100))
 			contextParts = append(contextParts, fmt.Sprintf("问题描述: %s", match.Item.Problem))
 			contextParts = append(contextParts, fmt.Sprintf("根因分析: %s", match.Item.Cause))
 			contextParts = append(contextParts, fmt.Sprintf("解决方案: %s", match.Item.Solution))
-			if i < len(knowledgeMatches)-1 {
+			if i < len(matches)-1 {
 				contextParts = append(contextParts, "")
 			}
 		}
